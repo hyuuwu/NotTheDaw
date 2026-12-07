@@ -1,8 +1,9 @@
 name: Build
 
 # Builds the app and runs the core tests on every work branch that tests.yml doesn't cover (tests.yml runs on main,
-# wip/** and pull requests; round-build.yml on ci/**), and keeps the Linux build as a downloadable artifact, so a
-# branch can be tried without building it locally. Also runs by hand (Actions › Build › Run workflow).
+# wip/** and pull requests; round-build.yml on ci/**), and keeps the Linux and Windows builds as downloadable artifacts,
+# so a branch can be tried without building it locally. Also runs by hand on any branch, main included
+# (Actions › Build › Run workflow).
 on:
   push:
     branches-ignore: [main, 'wip/**', 'ci/**']
@@ -20,6 +21,8 @@ permissions:
 env:
   JUCE_VERSION: 8.0.4
   JUCE_SHA256: 0effe9823a6fd8a4f98e5c08be7d308350e417b2d15dcf34011e778fefbbf005
+  ZIG_VERSION: 0.14.1
+  ZIG_SHA256: 24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c
 
 jobs:
   linux:
@@ -100,5 +103,105 @@ jobs:
           path: |
             test-logs
             selftest.txt
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # Windows: cross-compiled with Zig (clang + MinGW-w64) on Linux, as release.yml builds the released LYNX.exe; unsigned
+  windows-build:
+    name: Windows build (zig)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Zig and JUCE (checksums verified)
+        run: |
+          curl -fsSL -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256  zig.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/zig" && tar xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components 1 && rm zig.tar.xz
+          curl -fsSL -o juce.tar.gz "https://github.com/juce-framework/JUCE/archive/refs/tags/$JUCE_VERSION.tar.gz"
+          echo "$JUCE_SHA256  juce.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/juce" && tar xzf juce.tar.gz -C "$RUNNER_TEMP/juce" --strip-components 1 && rm juce.tar.gz
+
+      # the script's own object cache (round-build.yml's): unchanged sources are copied, not compiled
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/lynx-objcache
+          key: build-win-objcache-${{ github.run_id }}
+          restore-keys: |
+            build-win-objcache-
+            round-objcache-
+
+      - name: Build LYNX.exe
+        run: |
+          ulimit -s 1048576 || true
+          ZIG="$RUNNER_TEMP/zig/zig" JUCE_DIR="$RUNNER_TEMP/juce" OUT=build-win JOBS="$(nproc)" \
+            scripts/build-windows-zig.sh 2>&1 | grep -v '^1 warning generated\.$'
+          ./scripts/fetch-onnxruntime.sh windows build-win
+          ls -la build-win/*.exe build-win/*.dll
+          sha256sum build-win/LYNX.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-win-raw
+          retention-days: 2
+          if-no-files-found: error
+          path: |
+            build-win/*.exe
+            build-win/*.dll
+            build-win/*.pdb
+
+  # The Windows build on a real Windows machine: its self-test, then the zip to download
+  windows:
+    name: Windows self-test and package
+    needs: windows-build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-win-raw
+          path: bin
+
+      - name: Self-test
+        shell: pwsh
+        run: |
+          $p = Start-Process bin\LYNX.exe -ArgumentList '--selftest', "$PWD\selftest.txt", "$PWD\selftest-demo.lynx" -Wait -PassThru
+          Get-Content selftest.txt
+          if ($p.ExitCode -ne 0 -or -not (Select-String -Path selftest.txt -Pattern '^result=OK' -Quiet)) { throw "self-test failed (exit $($p.ExitCode))" }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "LYNX-$($env:GITHUB_REF_NAME -replace '/', '-')-$($env:GITHUB_SHA.Substring(0, 7))-windows-x64"
+          New-Item -ItemType Directory -Force "dist\$name" | Out-Null
+          Get-ChildItem bin -Include *.exe, *.dll -Recurse | Copy-Item -Destination "dist\$name"
+          Copy-Item LICENSE, THIRD_PARTY.md "dist\$name"
+          Compress-Archive -Path "dist\$name\*" -DestinationPath "dist\$name.zip"
+          "PACKAGE=$name" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Upload the Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}
+          path: dist/${{ env.PACKAGE }}.zip
+          retention-days: 14
+
+      - name: Upload the symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: LYNX-windows-symbols
+          path: bin/*.pdb
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Upload the self-test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-selftest
+          path: selftest.txt
           retention-days: 7
           if-no-files-found: ignore
